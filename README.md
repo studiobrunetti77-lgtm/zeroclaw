@@ -105,6 +105,17 @@ cd zeroclaw
 cargo install zeroclaw
 ```
 
+### Rust version requirement
+
+`cargo install zeroclaw` and other source builds require Rust **1.86+** (MSRV), as declared in `Cargo.toml`.
+
+To install the required toolchain:
+
+```bash
+rustup toolchain install 1.86
+cargo +1.86 install zeroclaw
+```
+
 ### First Run
 
 ```bash
