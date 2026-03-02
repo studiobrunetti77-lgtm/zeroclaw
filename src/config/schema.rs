@@ -5259,6 +5259,32 @@ impl ChannelConfig for GitHubConfig {
     }
 }
 
+/// Access policy for BlueBubbles direct (1:1) messages.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlueBubblesDmPolicy {
+    /// Allow all DMs (legacy behaviour; `allowed_senders` still filters when non-empty).
+    #[default]
+    Open,
+    /// Only allow senders in `allowed_senders`.
+    Allowlist,
+    /// Silently drop all DMs.
+    Disabled,
+}
+
+/// Access policy for BlueBubbles group chats.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlueBubblesGroupPolicy {
+    /// Allow messages from all group chats.
+    #[default]
+    Open,
+    /// Only allow groups whose GUID is in `group_allow_from`.
+    Allowlist,
+    /// Silently drop all group messages.
+    Disabled,
+}
+
 /// BlueBubbles iMessage bridge channel configuration.
 ///
 /// BlueBubbles is a self-hosted macOS server that exposes iMessage via a
@@ -5279,19 +5305,48 @@ pub struct BlueBubblesConfig {
     /// Sender handles to silently ignore (e.g. suppress echoed outbound messages).
     #[serde(default)]
     pub ignore_senders: Vec<String>,
+    /// Access policy for direct (1:1) messages. Default: `open`.
+    #[serde(default)]
+    pub dm_policy: BlueBubblesDmPolicy,
+    /// Access policy for group chats. Default: `open`.
+    #[serde(default)]
+    pub group_policy: BlueBubblesGroupPolicy,
+    /// Chat GUIDs allowed when `group_policy = "allowlist"`.
+    #[serde(default)]
+    pub group_allow_from: Vec<String>,
+    /// When `true`, send a read receipt to BlueBubbles after processing each
+    /// inbound message. Default: `true`.
+    #[serde(default = "default_true")]
+    pub send_read_receipts: bool,
 }
 
 impl std::fmt::Debug for BlueBubblesConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted_server_url = redact_url_userinfo_for_debug(&self.server_url);
+        // allowed_senders, ignore_senders, and group_allow_from can contain user
+        // phone numbers / chat identifiers — emit only a count to avoid leaking PII.
         f.debug_struct("BlueBubblesConfig")
             .field("server_url", &redacted_server_url)
             .field("password", &"[REDACTED]")
-            .field("allowed_senders", &self.allowed_senders)
+            .field(
+                "allowed_senders",
+                &format!("[{} items]", self.allowed_senders.len()),
+            )
             .field(
                 "webhook_secret",
                 &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "ignore_senders",
+                &format!("[{} items]", self.ignore_senders.len()),
+            )
+            .field("dm_policy", &self.dm_policy)
+            .field("group_policy", &self.group_policy)
+            .field(
+                "group_allow_from",
+                &format!("[{} items]", self.group_allow_from.len()),
+            )
+            .field("send_read_receipts", &self.send_read_receipts)
             .finish()
     }
 }
@@ -9611,6 +9666,10 @@ mod tests {
             allowed_senders: vec!["*".to_string()],
             webhook_secret: Some("hook-secret".to_string()),
             ignore_senders: vec![],
+            dm_policy: BlueBubblesDmPolicy::default(),
+            group_policy: BlueBubblesGroupPolicy::default(),
+            group_allow_from: vec![],
+            send_read_receipts: true,
         };
 
         let debug_output = format!("{cfg:?}");

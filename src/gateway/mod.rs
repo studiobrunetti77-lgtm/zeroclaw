@@ -111,6 +111,13 @@ fn hash_webhook_secret(value: &str) -> String {
 /// How often the rate limiter sweeps stale IP entries from its map.
 const RATE_LIMITER_SWEEP_INTERVAL_SECS: u64 = 300; // 5 minutes
 
+/// Maximum number of concurrently-running BlueBubbles webhook background tasks
+/// (transcription + LLM inference + reply).  Bounded to prevent resource
+/// exhaustion under burst/retry conditions.  New webhooks that arrive while
+/// the pool is full are immediately rejected with 503.
+static BB_WORKER_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
+
 #[derive(Debug)]
 struct SlidingWindowRateLimiter {
     limit_per_window: u32,
@@ -554,12 +561,21 @@ pub async fn run_gateway(host: &str, port: u16, config: Config) -> Result<()> {
     // BlueBubbles channel (if configured)
     let bluebubbles_channel: Option<Arc<BlueBubblesChannel>> =
         config.channels_config.bluebubbles.as_ref().map(|bb| {
-            Arc::new(BlueBubblesChannel::new(
-                bb.server_url.clone(),
-                bb.password.clone(),
-                bb.allowed_senders.clone(),
-                bb.ignore_senders.clone(),
-            ))
+            Arc::new(
+                BlueBubblesChannel::new(
+                    bb.server_url.clone(),
+                    bb.password.clone(),
+                    bb.allowed_senders.clone(),
+                    bb.ignore_senders.clone(),
+                )
+                .with_policies(
+                    bb.dm_policy,
+                    bb.group_policy,
+                    bb.group_allow_from.clone(),
+                    bb.send_read_receipts,
+                )
+                .with_transcription(config.transcription.clone()),
+            )
         });
     let bluebubbles_webhook_secret: Option<Arc<str>> = config
         .channels_config
@@ -2290,6 +2306,7 @@ async fn handle_github_webhook(
 }
 
 /// POST /bluebubbles — incoming BlueBubbles iMessage webhook
+#[allow(clippy::large_futures)]
 async fn handle_bluebubbles_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2324,59 +2341,84 @@ async fn handle_bluebubbles_webhook(
         );
     };
 
-    let messages = bluebubbles.parse_webhook_payload(&payload);
-
-    if messages.is_empty() {
-        return (StatusCode::OK, Json(serde_json::json!({"status": "ok"})));
-    }
-
-    for msg in &messages {
-        tracing::info!(
-            "BlueBubbles iMessage from {}: {}",
-            msg.sender,
-            truncate_with_ellipsis(&msg.content, 50)
-        );
-
-        if state.auto_save {
-            let key = bluebubbles_memory_key(msg);
-            let _ = state
-                .mem
-                .store(&key, &msg.content, MemoryCategory::Conversation, None)
-                .await;
+    // Acknowledge the request immediately and process asynchronously.
+    //
+    // Transcription (especially the Python whisper fallback) can take 30-90 s,
+    // which exceeds the global gateway timeout.  Returning 202 before the
+    // Acquire a concurrency slot before spawning.  Reject immediately if the
+    // pool is exhausted rather than queuing unbounded work.
+    let permit = match Arc::clone(&*BB_WORKER_SEMAPHORE).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::warn!("BlueBubbles worker pool exhausted — dropping webhook");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "worker pool exhausted, retry later"})),
+            );
         }
+    };
 
-        let _ = bluebubbles.start_typing(&msg.reply_target).await;
-        let leak_guard_cfg = gateway_outbound_leak_guard_snapshot(&state);
+    // slow work starts keeps the HTTP lifecycle within the timeout budget while
+    // the background task handles transcription, LLM inference, and reply.
+    let bb = Arc::clone(bluebubbles);
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _permit = permit; // released when this task completes
+        let messages = bb.parse_webhook_payload_with_transcription(&payload).await;
 
-        match run_gateway_chat_with_tools(&state, &msg.content, None).await {
-            Ok(response) => {
-                let _ = bluebubbles.stop_typing(&msg.reply_target).await;
-                let safe_response = sanitize_gateway_response(
-                    &response,
-                    state.tools_registry_exec.as_ref(),
-                    &leak_guard_cfg,
-                );
-                if let Err(e) = bluebubbles
-                    .send(&SendMessage::new(safe_response, &msg.reply_target))
-                    .await
-                {
-                    tracing::error!("Failed to send BlueBubbles reply: {e}");
-                }
-            }
-            Err(e) => {
-                let _ = bluebubbles.stop_typing(&msg.reply_target).await;
-                tracing::error!("LLM error for BlueBubbles message: {e:#}");
-                let _ = bluebubbles
-                    .send(&SendMessage::new(
-                        "Sorry, I couldn't process your message right now.",
-                        &msg.reply_target,
-                    ))
+        for msg in &messages {
+            tracing::info!(
+                "BlueBubbles iMessage from {}: {}",
+                msg.sender,
+                truncate_with_ellipsis(&msg.content, 50)
+            );
+
+            if state_bg.auto_save {
+                let key = bluebubbles_memory_key(msg);
+                let _ = state_bg
+                    .mem
+                    .store(&key, &msg.content, MemoryCategory::Conversation, None)
                     .await;
             }
-        }
-    }
 
-    (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+            let _ = bb.start_typing(&msg.reply_target).await;
+            let leak_guard_cfg = gateway_outbound_leak_guard_snapshot(&state_bg);
+
+            match run_gateway_chat_with_tools(&state_bg, &msg.content, None).await {
+                Ok(response) => {
+                    let _ = bb.stop_typing(&msg.reply_target).await;
+                    let safe_response = sanitize_gateway_response(
+                        &response,
+                        state_bg.tools_registry_exec.as_ref(),
+                        &leak_guard_cfg,
+                    );
+                    if let Err(e) = bb
+                        .send(&SendMessage::new(safe_response, &msg.reply_target))
+                        .await
+                    {
+                        tracing::error!("Failed to send BlueBubbles reply: {e}");
+                    } else {
+                        bb.mark_read(&msg.reply_target).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = bb.stop_typing(&msg.reply_target).await;
+                    tracing::error!("LLM error for BlueBubbles message: {e:#}");
+                    let _ = bb
+                        .send(&SendMessage::new(
+                            "Sorry, I couldn't process your message right now.",
+                            &msg.reply_target,
+                        ))
+                        .await;
+                }
+            }
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"status": "accepted"})),
+    )
 }
 
 /// GET /wati — WATI webhook verification (echoes hub.challenge)

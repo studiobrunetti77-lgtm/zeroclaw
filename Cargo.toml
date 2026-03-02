@@ -248,6 +248,9 @@ whatsapp-web = ["dep:wa-rs", "dep:wa-rs-core", "dep:wa-rs-binary", "dep:wa-rs-pr
 firecrawl = []
 web-fetch-html2md = ["dep:html2md"]
 
+[profile.dev]
+split-debuginfo = "unpacked"  # skip dsymutil on macOS; no effect on Linux/Windows
+
 [profile.release]
 opt-level = "z"      # Optimize for size
 lto = "fat"          # Maximum cross-crate optimization for smaller binaries

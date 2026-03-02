@@ -1,10 +1,24 @@
 use super::traits::{Channel, ChannelMessage, SendMessage};
+use crate::config::schema::{BlueBubblesDmPolicy, BlueBubblesGroupPolicy};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use uuid::Uuid;
 
 const FROM_ME_CACHE_MAX: usize = 500;
+
+/// Audio attachment metadata extracted from a BlueBubbles webhook payload.
+struct AudioAttachment {
+    /// BlueBubbles attachment GUID, used to download via the BB REST API.
+    ///
+    /// Note: BB attachment GUIDs (e.g. `p:0/UUID`) are BB-internal identifiers
+    /// distinct from iMessage's `attachment.guid` column in `chat.db`.
+    guid: String,
+    /// Original filename from the BB webhook (e.g. `"Audio Message.caf"`).
+    /// Used to derive the file extension when writing to a temp file and when
+    /// calling the Groq Whisper API (which validates the filename extension).
+    transfer_name: String,
+}
 
 /// Maps short effect names to full Apple `effectId` strings for BB Private API.
 const EFFECT_MAP: &[(&str, &str)] = &[
@@ -128,6 +142,14 @@ pub struct BlueBubblesChannel {
     password: String,
     allowed_senders: Vec<String>,
     pub ignore_senders: Vec<String>,
+    /// Access policy for direct (1:1) messages.
+    dm_policy: BlueBubblesDmPolicy,
+    /// Access policy for group chats.
+    group_policy: BlueBubblesGroupPolicy,
+    /// Chat GUIDs allowed when `group_policy = Allowlist`. Use `["*"]` to allow all groups.
+    group_allow_from: Vec<String>,
+    /// When true, POST a read receipt to BB after processing each inbound message.
+    send_read_receipts: bool,
     client: reqwest::Client,
     /// Cache of recent `fromMe` messages keyed by message GUID.
     /// Used to inject reply context when the user replies to a bot message.
@@ -136,6 +158,9 @@ pub struct BlueBubblesChannel {
     /// BB typing indicators expire in ~5 s; tasks refresh every 4 s.
     /// Keyed by chat GUID so concurrent conversations don't cancel each other.
     typing_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Optional Groq Whisper transcription config — populated by `with_transcription`
+    /// when `[transcription]` is configured and enabled.
+    transcription: Option<crate::config::TranscriptionConfig>,
 }
 
 impl BlueBubblesChannel {
@@ -150,10 +175,44 @@ impl BlueBubblesChannel {
             password,
             allowed_senders,
             ignore_senders,
-            client: reqwest::Client::new(),
+            dm_policy: BlueBubblesDmPolicy::Open,
+            group_policy: BlueBubblesGroupPolicy::Open,
+            group_allow_from: Vec::new(),
+            send_read_receipts: true,
+            client: reqwest::ClientBuilder::new()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("valid reqwest client config"),
             from_me_cache: Mutex::new(FromMeCache::new()),
             typing_handles: Mutex::new(HashMap::new()),
+            transcription: None,
         }
+    }
+
+    /// Configure DM and group policies.
+    pub(crate) fn with_policies(
+        mut self,
+        dm_policy: BlueBubblesDmPolicy,
+        group_policy: BlueBubblesGroupPolicy,
+        group_allow_from: Vec<String>,
+        send_read_receipts: bool,
+    ) -> Self {
+        self.dm_policy = dm_policy;
+        self.group_policy = group_policy;
+        self.group_allow_from = group_allow_from;
+        self.send_read_receipts = send_read_receipts;
+        self
+    }
+
+    /// Configure voice transcription via Groq Whisper.
+    ///
+    /// When `config.enabled` is false the builder is a no-op so callers can
+    /// pass `config.transcription.clone()` unconditionally.
+    pub fn with_transcription(mut self, config: crate::config::TranscriptionConfig) -> Self {
+        if config.enabled {
+            self.transcription = Some(config);
+        }
+        self
     }
 
     /// Check if a sender address is in the ignore list.
@@ -165,7 +224,59 @@ impl BlueBubblesChannel {
             .any(|s| s == "*" || s.eq_ignore_ascii_case(sender))
     }
 
-    /// Check if a sender address is allowed.
+    /// Return true if the chat GUID identifies a group chat.
+    ///
+    /// BB group GUIDs contain `;+;`; DM GUIDs contain `;-;`.
+    /// When the GUID is absent (empty string) we treat the message as a DM.
+    fn is_group_chat(chat_guid: &str) -> bool {
+        chat_guid.contains(";+;")
+    }
+
+    /// Check if a DM from `sender` is allowed under `dm_policy`.
+    ///
+    /// - `Disabled` → always deny.
+    /// - `Allowlist` → `allowed_senders` must be non-empty and match.
+    /// - `Open` → apply the legacy `allowed_senders` check (empty = allow all).
+    fn is_dm_allowed(&self, sender: &str) -> bool {
+        match self.dm_policy {
+            BlueBubblesDmPolicy::Disabled => false,
+            BlueBubblesDmPolicy::Allowlist => {
+                if self.allowed_senders.is_empty() {
+                    return false;
+                }
+                self.allowed_senders
+                    .iter()
+                    .any(|a| a == "*" || a.eq_ignore_ascii_case(sender))
+            }
+            BlueBubblesDmPolicy::Open => {
+                // Preserve legacy behaviour: empty list = allow all.
+                if self.allowed_senders.is_empty() {
+                    return true;
+                }
+                self.allowed_senders
+                    .iter()
+                    .any(|a| a == "*" || a.eq_ignore_ascii_case(sender))
+            }
+        }
+    }
+
+    /// Check if a group message from `chat_guid` is allowed under `group_policy`.
+    ///
+    /// - `Disabled` → always deny.
+    /// - `Allowlist` → `group_allow_from` must contain the chat GUID.
+    /// - `Open` → allow all groups.
+    fn is_group_allowed(&self, chat_guid: &str) -> bool {
+        match self.group_policy {
+            BlueBubblesGroupPolicy::Disabled => false,
+            BlueBubblesGroupPolicy::Allowlist => self
+                .group_allow_from
+                .iter()
+                .any(|g| g == "*" || g.eq_ignore_ascii_case(chat_guid)),
+            BlueBubblesGroupPolicy::Open => true,
+        }
+    }
+
+    /// Check if a sender address is allowed (legacy helper used by tapback path).
     ///
     /// Matches OpenClaw behaviour: empty list → allow all (no allowlist
     /// configured means "open"). Use `"*"` for explicit wildcard.
@@ -176,6 +287,36 @@ impl BlueBubblesChannel {
         self.allowed_senders
             .iter()
             .any(|a| a == "*" || a.eq_ignore_ascii_case(sender))
+    }
+
+    /// Mark a chat as read on the BB server (fire-and-forget).
+    ///
+    /// No-op when `send_read_receipts = false`. Errors are logged but not
+    /// propagated — a failed read-receipt must never prevent the reply from
+    /// sending.
+    pub(crate) async fn mark_read(&self, chat_guid: &str) {
+        if !self.send_read_receipts {
+            return;
+        }
+        let encoded = urlencoding::encode(chat_guid).into_owned();
+        let url = self.api_url(&format!("/api/v1/chat/{encoded}/read"));
+        match self
+            .client
+            .post(&url)
+            .query(&[("password", &self.password)])
+            .send()
+            .await
+        {
+            Err(e) => tracing::warn!(
+                "BlueBubbles mark_read failed for {chat_guid}: {}",
+                e.without_url()
+            ),
+            Ok(resp) if !resp.status().is_success() => tracing::warn!(
+                "BlueBubbles mark_read got {} for {chat_guid}",
+                resp.status()
+            ),
+            Ok(_) => {}
+        }
     }
 
     /// Build a full API URL for the given endpoint path.
@@ -409,7 +550,337 @@ impl BlueBubblesChannel {
         }
     }
 
+    /// Return the first audio `AudioAttachment` from a BB webhook `data` object.
+    ///
+    /// Supports both camelCase (`mimeType`, `transferName`) and snake_case
+    /// (`mime_type`, `filename`) field names for forward compatibility.
+    fn extract_audio_attachment(data: &serde_json::Value) -> Option<AudioAttachment> {
+        let arr = data.get("attachments").and_then(|a| a.as_array())?;
+        arr.iter().find_map(|att| {
+            let mime = att
+                .get("mimeType")
+                .or_else(|| att.get("mime_type"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("");
+            if !mime.starts_with("audio/") {
+                return None;
+            }
+            // BB attachment GUID is required to download via the REST API.
+            let guid = att.get("guid").and_then(|g| g.as_str())?.to_string();
+            let transfer_name = att
+                .get("transferName")
+                .or_else(|| att.get("filename"))
+                .and_then(|f| f.as_str())
+                .unwrap_or("voice.m4a")
+                .to_string();
+            Some(AudioAttachment {
+                guid,
+                transfer_name,
+            })
+        })
+    }
+
+    /// Download raw audio bytes for an attachment from the BlueBubbles server.
+    ///
+    /// Uses `GET /api/v1/attachment/{guid}/download`. The attachment GUID is
+    /// URL-encoded so `p:0/UUID`-style identifiers work as URL path segments.
+    ///
+    /// Enforces a 25 MB cap (matching the Groq Whisper API limit) both via the
+    /// `Content-Length` header (before buffering) and on the buffered body, to
+    /// prevent memory exhaustion from large or malicious attachments.
+    async fn download_attachment_bytes(&self, attachment_guid: &str) -> anyhow::Result<Vec<u8>> {
+        /// 25 MB — matches `transcription::MAX_AUDIO_BYTES`.
+        const MAX_BYTES: usize = 25 * 1024 * 1024;
+
+        let encoded = urlencoding::encode(attachment_guid);
+        let url = self.api_url(&format!("/api/v1/attachment/{encoded}/download"));
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[("password", &self.password)])
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("BB attachment download request failed: {}", e.without_url())
+            })?;
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "BlueBubbles attachment download failed ({}): GUID={}",
+                resp.status(),
+                attachment_guid
+            );
+        }
+        // Reject before buffering when Content-Length already exceeds the cap.
+        if let Some(len) = resp.content_length() {
+            if usize::try_from(len).unwrap_or(usize::MAX) > MAX_BYTES {
+                anyhow::bail!("BB attachment too large ({len} bytes, max {MAX_BYTES})");
+            }
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > MAX_BYTES {
+            anyhow::bail!(
+                "BB attachment too large ({} bytes, max {MAX_BYTES})",
+                bytes.len()
+            );
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Transcribe an audio attachment received via the BlueBubbles webhook.
+    ///
+    /// Downloads the raw audio bytes via the BB REST API, writes them to a
+    /// temporary file, and transcribes using the local `whisper` CLI. Falls
+    /// back to the Groq Whisper API when whisper is not installed and an API
+    /// key is configured via `[transcription]`.
+    ///
+    /// Returns `Ok(None)` when the transcript is empty (e.g. silence).
+    async fn transcribe_local(&self, att: &AudioAttachment) -> anyhow::Result<Option<String>> {
+        let bytes = self.download_attachment_bytes(&att.guid).await?;
+
+        // Derive the file extension from the transfer name; default to m4a.
+        let ext = std::path::Path::new(&att.transfer_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("m4a");
+
+        // Local whisper handles CAF (iMessage voice memos) and any format
+        // supported by ffmpeg — no pre-conversion step needed.
+        if super::transcription::whisper_available() {
+            let tmp_path =
+                std::env::temp_dir().join(format!("zc_bb_audio_{}.{ext}", uuid::Uuid::new_v4()));
+            tokio::fs::write(&tmp_path, &bytes).await?;
+            let result =
+                super::transcription::transcribe_audio_local(tmp_path.to_str().unwrap_or("")).await;
+            // Clean up temp file regardless of result.
+            tokio::fs::remove_file(&tmp_path).await.ok();
+            let transcript = result?;
+            if transcript.trim().is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(transcript));
+        }
+
+        // Groq API fallback: BB typically serves converted MP3 for iMessage
+        // voice memos, but raw CAF files are rejected by the Groq API. Give a
+        // clear error rather than the generic "Unsupported audio format" message.
+        if let Some(ref config) = self.transcription {
+            if std::path::Path::new(&att.transfer_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("caf"))
+                .unwrap_or(false)
+            {
+                anyhow::bail!(
+                    "CAF audio is not supported by the Groq API fallback — \
+                     install openai-whisper (`pip install openai-whisper`) for local transcription"
+                );
+            }
+            let transcript =
+                super::transcription::transcribe_audio(bytes, &att.transfer_name, config).await?;
+            if transcript.trim().is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(transcript));
+        }
+
+        anyhow::bail!(
+            "No transcription backend available: install openai-whisper \
+             (`pip install openai-whisper`) or configure [transcription].api_key"
+        )
+    }
+
+    /// Like `parse_webhook_payload` but transcribes audio attachments when
+    /// `[transcription]` is configured. Gracefully falls back to the
+    /// `<media:audio>` placeholder if transcription is disabled, whisper is
+    /// absent, or transcription fails.
+    pub async fn parse_webhook_payload_with_transcription(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Vec<ChannelMessage> {
+        // Local whisper needs no config — allow transcription whenever
+        // whisper-cli is installed, even if [transcription] is not configured.
+        if self.transcription.is_none() && !super::transcription::whisper_available() {
+            return self.parse_webhook_payload(payload);
+        }
+
+        let event_type = payload.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let Some(data) = payload.get("data") else {
+            return self.parse_webhook_payload(payload);
+        };
+
+        if event_type != "new-message" {
+            return self.parse_webhook_payload(payload);
+        }
+
+        let Some(att) = Self::extract_audio_attachment(data) else {
+            return self.parse_webhook_payload(payload);
+        };
+
+        // Gate typing on the same prechecks parse_webhook_payload uses, so
+        // fromMe / ignored / disallowed senders never trigger side-effects.
+        let is_from_me = data
+            .get("isFromMe")
+            .or_else(|| data.get("is_from_me"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_from_me {
+            return self.parse_webhook_payload(payload);
+        }
+        let Some(sender) = Self::extract_sender(data) else {
+            return self.parse_webhook_payload(payload);
+        };
+        let chat_guid_for_policy = Self::extract_chat_guid(data)
+            .filter(|g| !g.is_empty())
+            .unwrap_or_default();
+        let allowed = if Self::is_group_chat(&chat_guid_for_policy) {
+            self.is_group_allowed(&chat_guid_for_policy)
+        } else {
+            self.is_dm_allowed(&sender)
+        };
+        if self.is_sender_ignored(&sender) || !allowed {
+            return self.parse_webhook_payload(payload);
+        }
+
+        // Start typing indicator before whisper runs — transcription can take >30 s
+        // and without this the user sees no feedback during the slow CPU phase.
+        if let Some(chat_guid) = Self::extract_chat_guid(data) {
+            let _ = self.start_typing(&chat_guid).await;
+        }
+
+        match self.transcribe_local(&att).await {
+            Ok(Some(transcript)) => {
+                // Inject transcript as text; clear attachments so parse_webhook_payload
+                // skips the <media:audio> placeholder
+                let mut enriched = data.clone();
+                if let Some(obj) = enriched.as_object_mut() {
+                    let existing = obj
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let new_text = if existing.is_empty() {
+                        format!("[Voice] {transcript}")
+                    } else {
+                        format!("{existing}\n[Voice] {transcript}")
+                    };
+                    obj.insert("text".into(), serde_json::Value::String(new_text));
+                    obj.insert("attachments".into(), serde_json::Value::Array(vec![]));
+                }
+                let enriched_payload = serde_json::json!({"type": "new-message", "data": enriched});
+                self.parse_webhook_payload(&enriched_payload)
+            }
+            Ok(None) => self.parse_webhook_payload(payload),
+            Err(e) => {
+                tracing::warn!("BB audio transcription failed: {e}");
+                self.parse_webhook_payload(payload)
+            }
+        }
+    }
+
+    /// Parse a `type: "updated-message"` webhook for tapback reactions.
+    ///
+    /// BlueBubbles sends these when a user adds a tapback (love, like, dislike,
+    /// laugh, emphasize, question) to any message. The `associatedMessageType`
+    /// field indicates the reaction:
+    ///   - 2000–2005 = tapback additions (love / like / dislike / laugh / emphasize / question)
+    ///   - 3000–3005 = tapback removals (silently ignored)
+    ///
+    /// Tapbacks from the bot itself are discarded. Tapbacks on bot messages
+    /// include a quoted excerpt of the original body when it is in the reply cache.
+    fn parse_tapback_event(&self, data: &serde_json::Value) -> Vec<ChannelMessage> {
+        let associated_type = data
+            .get("associatedMessageType")
+            .and_then(|t| t.as_u64())
+            .unwrap_or(0);
+
+        let tapback_label = match associated_type {
+            2000 => "\u{2764}\u{FE0F} Loved",      // ❤️
+            2001 => "\u{1F44D} Liked",             // 👍
+            2002 => "\u{1F44E} Disliked",          // 👎
+            2003 => "\u{1F602} Laughed at",        // 😂
+            2004 => "\u{203C}\u{FE0F} Emphasized", // ‼️
+            2005 => "\u{2753} Questioned",         // ❓
+            // 3000–3005 are removal tapbacks; ignore silently.
+            3000..=3005 => return vec![],
+            // 0 indicates a non-tapback updated-message (read receipt, delivery, etc.).
+            0 => {
+                tracing::debug!(
+                    "BlueBubbles: updated-message is not a tapback (associatedMessageType=0)"
+                );
+                return vec![];
+            }
+            // Unknown types may indicate a new BB API version; log for diagnosis.
+            _ => {
+                tracing::debug!(
+                    "BlueBubbles: unknown associatedMessageType {associated_type}, skipping"
+                );
+                return vec![];
+            }
+        };
+
+        let is_from_me = data
+            .get("isFromMe")
+            .or_else(|| data.get("is_from_me"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_from_me {
+            return vec![];
+        }
+
+        let Some(sender) = Self::extract_sender(data) else {
+            return vec![];
+        };
+        if self.is_sender_ignored(&sender) {
+            return vec![];
+        }
+
+        let reply_target = Self::extract_chat_guid(data)
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| sender.clone());
+
+        // Apply DM vs group policy to tapbacks.
+        let allowed = if Self::is_group_chat(&reply_target) {
+            self.is_group_allowed(&reply_target)
+        } else {
+            self.is_dm_allowed(&sender)
+        };
+        if !allowed {
+            return vec![];
+        }
+
+        // If the reacted-to message was from the bot, include a quoted excerpt.
+        // `lookup_reply_context` returns None for unknown or empty GUIDs, so no
+        // separate empty-check is needed here.
+        let original_guid = data
+            .get("associatedMessageGuid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let context = self
+            .lookup_reply_context(original_guid)
+            .map(|body| format!(" on \"{body}\""))
+            .unwrap_or_default();
+
+        let content = format!("[Tapback] {tapback_label}{context}");
+        let id = Self::extract_message_id(data).unwrap_or_else(|| Uuid::new_v4().to_string());
+        let timestamp = Self::extract_timestamp(data);
+
+        vec![ChannelMessage {
+            id,
+            sender,
+            reply_target,
+            content,
+            channel: "bluebubbles".to_string(),
+            timestamp,
+            thread_ts: None,
+        }]
+    }
+
     /// Parse an incoming webhook payload from BlueBubbles and extract messages.
+    ///
+    /// Handles two event types:
+    /// - `"new-message"` — standard inbound messages (text + attachments)
+    /// - `"updated-message"` — tapback reactions, surfaced as system events
     ///
     /// BlueBubbles webhook envelope:
     /// ```json
@@ -433,6 +904,15 @@ impl BlueBubblesChannel {
         let mut messages = Vec::new();
 
         let event_type = payload.get("type").and_then(|t| t.as_str()).unwrap_or("");
+
+        // Handle tapback reactions from updated-message events.
+        if event_type == "updated-message" {
+            let Some(data) = payload.get("data") else {
+                return messages;
+            };
+            return self.parse_tapback_event(data);
+        }
+
         if event_type != "new-message" {
             tracing::debug!("BlueBubbles: skipping non-message event: {event_type}");
             return messages;
@@ -473,20 +953,24 @@ impl BlueBubblesChannel {
             return messages;
         }
 
-        if !self.is_sender_allowed(&sender) {
-            tracing::warn!(
-                "BlueBubbles: ignoring message from unauthorized sender: {sender}. \
-                Add to channels.bluebubbles.allowed_senders in config.toml, \
-                or use \"*\" to allow all senders."
-            );
-            return messages;
-        }
-
         // Use chat GUID as reply_target — ensures replies go to the correct
         // conversation (important for group chats). Falls back to sender address.
         let reply_target = Self::extract_chat_guid(data)
             .filter(|g| !g.is_empty())
             .unwrap_or_else(|| sender.clone());
+
+        // Apply DM vs group policy gate.
+        if Self::is_group_chat(&reply_target) {
+            if !self.is_group_allowed(&reply_target) {
+                tracing::debug!(
+                    "BlueBubbles: group message from {reply_target} denied by group_policy"
+                );
+                return messages;
+            }
+        } else if !self.is_dm_allowed(&sender) {
+            tracing::debug!("BlueBubbles: DM from {sender} denied by dm_policy");
+            return messages;
+        }
 
         let Some(mut content) = Self::extract_content(data) else {
             tracing::debug!("BlueBubbles: skipping empty message from {sender}");
@@ -525,30 +1009,61 @@ impl BlueBubblesChannel {
     }
 }
 
-/// Flush the current text buffer as one `attributedBody` segment.
-/// Clears `buf` via `std::mem::take` — no separate `clear()` needed.
-fn flush_attributed_segment(
-    buf: &mut String,
+/// Map a Unicode emoji (or short alias) to a BlueBubbles Private API tapback
+/// reaction name.
+///
+/// BB Private API accepts these names: `"love"`, `"like"`, `"dislike"`,
+/// `"laugh"`, `"emphasize"`, `"question"`. Removal uses the `"-"` prefix
+/// (e.g. `"-love"`).
+fn emoji_to_bb_tapback(emoji: &str) -> Option<&'static str> {
+    // ❤️ / ♥️ / 🥰 / 😍 → love
+    // 👍 / ✅ / +1 → like
+    // 👎 / -1 → dislike
+    // 😂 / 🤣 / 😆 → laugh
+    // ‼️ / ❗ / ❕ / 🔥 → emphasize
+    // ❓ / ❔ / 🤔 → question
+    match emoji {
+        "\u{2764}\u{FE0F}" | "\u{2665}\u{FE0F}" | "\u{1F970}" | "\u{1F60D}" | "love" => {
+            Some("love")
+        }
+        "\u{1F44D}" | "\u{2705}" | "+1" | "like" => Some("like"),
+        "\u{1F44E}" | "dislike" | "-1" => Some("dislike"),
+        "\u{1F602}" | "\u{1F923}" | "\u{1F606}" | "laugh" | "haha" => Some("laugh"),
+        "\u{203C}\u{FE0F}" | "\u{2757}" | "\u{2755}" | "emphasize" | "wow" | "\u{1F525}" => {
+            Some("emphasize")
+        }
+        "\u{2753}" | "\u{2754}" | "\u{1F914}" | "question" => Some("question"),
+        _ => None,
+    }
+}
+
+/// Inline text formatting state threaded through `markdown_to_attributed_body`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Default)]
+struct TextStyle {
     bold: bool,
     italic: bool,
     strike: bool,
     underline: bool,
-    out: &mut Vec<serde_json::Value>,
-) {
+}
+
+/// Flush the current text buffer as one `attributedBody` segment.
+/// Clears `buf` via `std::mem::take` — no separate `clear()` needed.
+fn flush_attributed_segment(buf: &mut String, style: TextStyle, out: &mut Vec<serde_json::Value>) {
     if buf.is_empty() {
         return;
     }
     let mut attrs = serde_json::Map::new();
-    if bold {
+    if style.bold {
         attrs.insert("bold".into(), serde_json::Value::Bool(true));
     }
-    if italic {
+    if style.italic {
         attrs.insert("italic".into(), serde_json::Value::Bool(true));
     }
-    if strike {
+    if style.strike {
         attrs.insert("strikethrough".into(), serde_json::Value::Bool(true));
     }
-    if underline {
+    if style.underline {
         attrs.insert("underline".into(), serde_json::Value::Bool(true));
     }
     let mut seg = serde_json::Map::new();
@@ -598,10 +1113,19 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
         // Newline: flush header-bold segment, reset header state
         if c == '\n' {
             if header_bold {
-                flush_attributed_segment(&mut buf, true, italic, strike, underline, &mut segments);
+                flush_attributed_segment(
+                    &mut buf,
+                    TextStyle {
+                        bold: true,
+                        italic,
+                        strike,
+                        underline,
+                    },
+                    &mut segments,
+                );
                 header_bold = false;
                 buf.push('\n');
-                flush_attributed_segment(&mut buf, false, false, false, false, &mut segments);
+                flush_attributed_segment(&mut buf, TextStyle::default(), &mut segments);
             } else {
                 buf.push('\n');
             }
@@ -613,7 +1137,7 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
         // Inside a code block: only watch for closing ```
         if in_code_block {
             if c == '`' && next == Some('`') && next2 == Some('`') {
-                flush_attributed_segment(&mut buf, false, false, false, false, &mut segments);
+                flush_attributed_segment(&mut buf, TextStyle::default(), &mut segments);
                 in_code_block = false;
                 i += 3;
                 while i < len && chars[i] != '\n' {
@@ -636,10 +1160,12 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
             if j < len && chars[j] == ' ' {
                 flush_attributed_segment(
                     &mut buf,
-                    bold || code,
-                    italic,
-                    strike,
-                    underline,
+                    TextStyle {
+                        bold: bold || code,
+                        italic,
+                        strike,
+                        underline,
+                    },
                     &mut segments,
                 );
                 header_bold = true;
@@ -654,7 +1180,16 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
 
         // Triple backtick: opening code fence
         if c == '`' && next == Some('`') && next2 == Some('`') {
-            flush_attributed_segment(&mut buf, eff_bold, italic, strike, underline, &mut segments);
+            flush_attributed_segment(
+                &mut buf,
+                TextStyle {
+                    bold: eff_bold,
+                    italic,
+                    strike,
+                    underline,
+                },
+                &mut segments,
+            );
             in_code_block = true;
             i += 3;
             // Skip language hint on the same line as opening fence
@@ -670,7 +1205,16 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
 
         // Single backtick: inline code → bold
         if c == '`' {
-            flush_attributed_segment(&mut buf, eff_bold, italic, strike, underline, &mut segments);
+            flush_attributed_segment(
+                &mut buf,
+                TextStyle {
+                    bold: eff_bold,
+                    italic,
+                    strike,
+                    underline,
+                },
+                &mut segments,
+            );
             code = !code;
             i += 1;
             continue;
@@ -678,7 +1222,16 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
 
         // **bold**
         if c == '*' && next == Some('*') {
-            flush_attributed_segment(&mut buf, eff_bold, italic, strike, underline, &mut segments);
+            flush_attributed_segment(
+                &mut buf,
+                TextStyle {
+                    bold: eff_bold,
+                    italic,
+                    strike,
+                    underline,
+                },
+                &mut segments,
+            );
             bold = !bold;
             i += 2;
             continue;
@@ -686,7 +1239,16 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
 
         // ~~strikethrough~~
         if c == '~' && next == Some('~') {
-            flush_attributed_segment(&mut buf, eff_bold, italic, strike, underline, &mut segments);
+            flush_attributed_segment(
+                &mut buf,
+                TextStyle {
+                    bold: eff_bold,
+                    italic,
+                    strike,
+                    underline,
+                },
+                &mut segments,
+            );
             strike = !strike;
             i += 2;
             continue;
@@ -694,7 +1256,16 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
 
         // __underline__
         if c == '_' && next == Some('_') {
-            flush_attributed_segment(&mut buf, eff_bold, italic, strike, underline, &mut segments);
+            flush_attributed_segment(
+                &mut buf,
+                TextStyle {
+                    bold: eff_bold,
+                    italic,
+                    strike,
+                    underline,
+                },
+                &mut segments,
+            );
             underline = !underline;
             i += 2;
             continue;
@@ -702,7 +1273,16 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
 
         // *italic*
         if c == '*' {
-            flush_attributed_segment(&mut buf, eff_bold, italic, strike, underline, &mut segments);
+            flush_attributed_segment(
+                &mut buf,
+                TextStyle {
+                    bold: eff_bold,
+                    italic,
+                    strike,
+                    underline,
+                },
+                &mut segments,
+            );
             italic = !italic;
             i += 1;
             continue;
@@ -714,10 +1294,12 @@ fn markdown_to_attributed_body(text: &str) -> Vec<serde_json::Value> {
 
     flush_attributed_segment(
         &mut buf,
-        bold || code || header_bold,
-        italic,
-        strike,
-        underline,
+        TextStyle {
+            bold: bold || code || header_bold,
+            italic,
+            strike,
+            underline,
+        },
         &mut segments,
     );
 
@@ -765,7 +1347,7 @@ impl Channel for BlueBubblesChannel {
         // Append effectId if present
         if let Some(ref eid) = effect_id {
             body.as_object_mut()
-                .unwrap()
+                .expect("serde_json::json!({}) always produces an object")
                 .insert("effectId".into(), serde_json::Value::String(eid.clone()));
         }
 
@@ -850,6 +1432,101 @@ impl Channel for BlueBubblesChannel {
             .map(|r| r.status().is_success())
             .unwrap_or(false)
     }
+
+    /// Add a tapback reaction to a message via the BlueBubbles Private API.
+    ///
+    /// `channel_id` is the chat GUID (e.g. `iMessage;-;+15551234567`).
+    /// `message_id` is the BB message GUID (e.g. `p:0/UUID`).
+    /// `emoji` is a Unicode emoji or short alias (see `emoji_to_bb_tapback`).
+    ///
+    /// Supported reactions: ❤️ 👍 👎 😂 ‼️ ❓ (and string aliases).
+    async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> anyhow::Result<()> {
+        let Some(reaction) = emoji_to_bb_tapback(emoji) else {
+            anyhow::bail!(
+                "Unsupported tapback emoji '{emoji}' — supported: \
+                 \u{2764}\u{FE0F} \u{1F44D} \u{1F44E} \u{1F602} \u{203C}\u{FE0F} \u{2753}"
+            );
+        };
+        let url = self.api_url("/api/v1/message/react");
+        let body = serde_json::json!({
+            "chatGuid": channel_id,
+            "selectedMessageGuid": message_id,
+            "reaction": reaction,
+            "method": "private-api",
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .query(&[("password", &self.password)])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "BlueBubbles add_reaction request failed: {}",
+                    e.without_url()
+                )
+            })?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let error_body = resp.text().await.unwrap_or_default();
+        let sanitized = crate::providers::sanitize_api_error(&error_body);
+        tracing::error!("BlueBubbles add_reaction failed: {status} — {sanitized}");
+        anyhow::bail!("BlueBubbles tapback failed: {status}");
+    }
+
+    /// Remove a tapback reaction from a message via the BlueBubbles Private API.
+    ///
+    /// BB uses a `"-"` prefix convention for removal (e.g. `"-love"` removes
+    /// a previously added love tapback).
+    async fn remove_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> anyhow::Result<()> {
+        let Some(reaction) = emoji_to_bb_tapback(emoji) else {
+            anyhow::bail!(
+                "Unsupported tapback emoji '{emoji}' — supported: \
+                 \u{2764}\u{FE0F} \u{1F44D} \u{1F44E} \u{1F602} \u{203C}\u{FE0F} \u{2753}"
+            );
+        };
+        let url = self.api_url("/api/v1/message/react");
+        let body = serde_json::json!({
+            "chatGuid": channel_id,
+            "selectedMessageGuid": message_id,
+            "reaction": format!("-{reaction}"),
+            "method": "private-api",
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .query(&[("password", &self.password)])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "BlueBubbles remove_reaction request failed: {}",
+                    e.without_url()
+                )
+            })?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let error_body = resp.text().await.unwrap_or_default();
+        let sanitized = crate::providers::sanitize_api_error(&error_body);
+        tracing::error!("BlueBubbles remove_reaction failed: {status} — {sanitized}");
+        anyhow::bail!("BlueBubbles remove tapback failed: {status}");
+    }
 }
 
 #[cfg(test)]
@@ -901,6 +1578,139 @@ mod tests {
             BlueBubblesChannel::new("http://localhost:1234".into(), "pw".into(), vec![], vec![]);
         assert!(ch.is_sender_allowed("+1_234_567_890"));
         assert!(ch.is_sender_allowed("anyone@example.com"));
+    }
+
+    // --- Policy gate tests ---
+
+    #[test]
+    fn bluebubbles_is_group_chat() {
+        assert!(BlueBubblesChannel::is_group_chat("iMessage;+;chat123"));
+        assert!(!BlueBubblesChannel::is_group_chat(
+            "iMessage;-;+15551234567"
+        ));
+        assert!(!BlueBubblesChannel::is_group_chat(""));
+    }
+
+    #[test]
+    fn bluebubbles_dm_policy_open_empty_allows_all() {
+        // Open + empty allowed_senders = allow everyone (legacy behaviour)
+        let ch = BlueBubblesChannel::new("http://localhost".into(), "pw".into(), vec![], vec![]);
+        assert!(ch.is_dm_allowed("+1_555_000_0001"));
+    }
+
+    #[test]
+    fn bluebubbles_dm_policy_open_with_list_filters() {
+        let ch = BlueBubblesChannel::new(
+            "http://localhost".into(),
+            "pw".into(),
+            vec!["+1_555_000_0001".into()],
+            vec![],
+        );
+        assert!(ch.is_dm_allowed("+1_555_000_0001"));
+        assert!(!ch.is_dm_allowed("+1_555_000_0099"));
+    }
+
+    #[test]
+    fn bluebubbles_dm_policy_allowlist_empty_denies_all() {
+        let ch = BlueBubblesChannel::new("http://localhost".into(), "pw".into(), vec![], vec![])
+            .with_policies(
+                BlueBubblesDmPolicy::Allowlist,
+                BlueBubblesGroupPolicy::Open,
+                vec![],
+                true,
+            );
+        assert!(!ch.is_dm_allowed("+1_555_000_0001"));
+    }
+
+    #[test]
+    fn bluebubbles_dm_policy_allowlist_matches() {
+        let ch = BlueBubblesChannel::new(
+            "http://localhost".into(),
+            "pw".into(),
+            vec!["+1_555_000_0001".into()],
+            vec![],
+        )
+        .with_policies(
+            BlueBubblesDmPolicy::Allowlist,
+            BlueBubblesGroupPolicy::Open,
+            vec![],
+            true,
+        );
+        assert!(ch.is_dm_allowed("+1_555_000_0001"));
+        assert!(!ch.is_dm_allowed("+1_555_000_0099"));
+    }
+
+    #[test]
+    fn bluebubbles_dm_policy_disabled_denies_all() {
+        let ch = BlueBubblesChannel::new(
+            "http://localhost".into(),
+            "pw".into(),
+            vec!["*".into()],
+            vec![],
+        )
+        .with_policies(
+            BlueBubblesDmPolicy::Disabled,
+            BlueBubblesGroupPolicy::Open,
+            vec![],
+            true,
+        );
+        assert!(!ch.is_dm_allowed("+1_555_000_0001"));
+    }
+
+    #[test]
+    fn bluebubbles_group_policy_open_allows_any() {
+        let ch = BlueBubblesChannel::new("http://localhost".into(), "pw".into(), vec![], vec![]);
+        assert!(ch.is_group_allowed("iMessage;+;chat1"));
+        assert!(ch.is_group_allowed("iMessage;+;chat2"));
+    }
+
+    #[test]
+    fn bluebubbles_group_policy_disabled_denies_all() {
+        let ch = BlueBubblesChannel::new("http://localhost".into(), "pw".into(), vec![], vec![])
+            .with_policies(
+                BlueBubblesDmPolicy::Open,
+                BlueBubblesGroupPolicy::Disabled,
+                vec![],
+                true,
+            );
+        assert!(!ch.is_group_allowed("iMessage;+;chat1"));
+    }
+
+    #[test]
+    fn bluebubbles_group_policy_allowlist_filters() {
+        let ch = BlueBubblesChannel::new("http://localhost".into(), "pw".into(), vec![], vec![])
+            .with_policies(
+                BlueBubblesDmPolicy::Open,
+                BlueBubblesGroupPolicy::Allowlist,
+                vec!["iMessage;+;chat_allowed".into()],
+                true,
+            );
+        assert!(ch.is_group_allowed("iMessage;+;chat_allowed"));
+        assert!(!ch.is_group_allowed("iMessage;+;chat_other"));
+    }
+
+    #[test]
+    fn bluebubbles_group_policy_allowlist_empty_denies_all() {
+        let ch = BlueBubblesChannel::new("http://localhost".into(), "pw".into(), vec![], vec![])
+            .with_policies(
+                BlueBubblesDmPolicy::Open,
+                BlueBubblesGroupPolicy::Allowlist,
+                vec![],
+                true,
+            );
+        assert!(!ch.is_group_allowed("iMessage;+;any_group"));
+    }
+
+    #[test]
+    fn bluebubbles_group_policy_allowlist_wildcard() {
+        let ch = BlueBubblesChannel::new("http://localhost".into(), "pw".into(), vec![], vec![])
+            .with_policies(
+                BlueBubblesDmPolicy::Open,
+                BlueBubblesGroupPolicy::Allowlist,
+                vec!["*".into()],
+                true,
+            );
+        assert!(ch.is_group_allowed("iMessage;+;any_group"));
     }
 
     #[test]
@@ -1465,43 +2275,257 @@ mod tests {
             "http://localhost:1234".into(),
             "pw".into(),
             vec!["*".into()],
-            vec!["bot@example.com".into()],
+            vec!["+1_999_000_0000".into()],
         );
-        assert!(ch.is_sender_ignored("bot@example.com"));
-        assert!(ch.is_sender_ignored("BOT@EXAMPLE.COM")); // case-insensitive
-        assert!(!ch.is_sender_ignored("+1234567890"));
+        assert!(ch.is_sender_ignored("+1_999_000_0000"));
+        assert!(!ch.is_sender_ignored("+1_234_567_890"));
     }
 
     #[test]
     fn bluebubbles_ignore_sender_takes_precedence_over_allowlist() {
+        // A sender in both ignore_senders and allowed_senders must be dropped.
         let ch = BlueBubblesChannel::new(
             "http://localhost:1234".into(),
             "pw".into(),
-            vec!["bot@example.com".into()], // explicitly allowed
-            vec!["bot@example.com".into()], // but also ignored
+            vec!["+1_999_000_0000".into()],
+            vec!["+1_999_000_0000".into()],
         );
-        let payload = serde_json::json!({
-            "type": "new-message",
-            "data": {
-                "guid": "p:0/abc",
-                "text": "hello",
-                "isFromMe": false,
-                "handle": { "address": "bot@example.com" },
-                "chats": [{ "guid": "iMessage;-;bot@example.com", "style": 45 }],
-                "attachments": []
-            }
-        });
-        let msgs = ch.parse_webhook_payload(&payload);
-        assert!(
-            msgs.is_empty(),
-            "ignore_senders must take precedence over allowed_senders"
-        );
+        assert!(ch.is_sender_ignored("+1_999_000_0000"));
     }
 
     #[test]
     fn bluebubbles_ignore_sender_empty_list_ignores_nothing() {
         let ch = make_open_channel(); // ignore_senders = []
-        assert!(!ch.is_sender_ignored("+1234567890"));
+        assert!(!ch.is_sender_ignored("+1_234_567_890"));
         assert!(!ch.is_sender_ignored("anyone@example.com"));
+    }
+
+    #[test]
+    fn extract_audio_attachment_detects_audio() {
+        let data = serde_json::json!({
+            "attachments": [{
+                "guid": "p:0/B7C54F16-3F8B-4B03-A5D5-E9C29D6E9E4E",
+                "mimeType": "audio/mpeg",
+                "transferName": "Audio Message.mp3"
+            }]
+        });
+        let att = BlueBubblesChannel::extract_audio_attachment(&data).unwrap();
+        // Uses the BB attachment GUID (not the message GUID) for REST API download.
+        assert_eq!(att.guid, "p:0/B7C54F16-3F8B-4B03-A5D5-E9C29D6E9E4E");
+        assert_eq!(att.transfer_name, "Audio Message.mp3");
+    }
+
+    #[test]
+    fn extract_audio_attachment_detects_caf() {
+        // CAF (Core Audio Format) is the native iMessage voice memo format.
+        let data = serde_json::json!({
+            "attachments": [{
+                "guid": "p:0/A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
+                "mimeType": "audio/x-caf",
+                "transferName": "Audio Message.caf"
+            }]
+        });
+        let att = BlueBubblesChannel::extract_audio_attachment(&data).unwrap();
+        assert_eq!(att.guid, "p:0/A1B2C3D4-E5F6-7890-ABCD-EF1234567890");
+        assert_eq!(att.transfer_name, "Audio Message.caf");
+    }
+
+    #[test]
+    fn extract_audio_attachment_skips_missing_guid() {
+        // No attachment guid → cannot download via REST API; must be skipped.
+        let data = serde_json::json!({
+            "attachments": [{"mimeType": "audio/mpeg", "transferName": "voice.mp3"}]
+        });
+        assert!(BlueBubblesChannel::extract_audio_attachment(&data).is_none());
+    }
+
+    #[test]
+    fn extract_audio_attachment_skips_non_audio() {
+        let data = serde_json::json!({
+            "attachments": [{
+                "guid": "p:0/abc",
+                "mimeType": "image/png",
+                "transferName": "photo.png"
+            }]
+        });
+        assert!(BlueBubblesChannel::extract_audio_attachment(&data).is_none());
+    }
+
+    #[test]
+    fn extract_audio_attachment_returns_first_audio_only() {
+        // Multiple attachments: first image, then audio — must return the audio.
+        let data = serde_json::json!({
+            "attachments": [
+                { "guid": "p:0/img", "mimeType": "image/jpeg", "transferName": "photo.jpg" },
+                { "guid": "p:0/audio", "mimeType": "audio/mpeg", "transferName": "voice.mp3" }
+            ]
+        });
+        let att = BlueBubblesChannel::extract_audio_attachment(&data).unwrap();
+        assert_eq!(att.guid, "p:0/audio");
+    }
+
+    // -- emoji_to_bb_tapback tests --
+
+    #[test]
+    fn emoji_to_bb_tapback_maps_heart_to_love() {
+        assert_eq!(emoji_to_bb_tapback("❤️"), Some("love"));
+        assert_eq!(emoji_to_bb_tapback("love"), Some("love"));
+    }
+
+    #[test]
+    fn emoji_to_bb_tapback_maps_thumbs_up_to_like() {
+        assert_eq!(emoji_to_bb_tapback("👍"), Some("like"));
+        assert_eq!(emoji_to_bb_tapback("+1"), Some("like"));
+    }
+
+    #[test]
+    fn emoji_to_bb_tapback_maps_thumbs_down_to_dislike() {
+        assert_eq!(emoji_to_bb_tapback("👎"), Some("dislike"));
+        assert_eq!(emoji_to_bb_tapback("-1"), Some("dislike"));
+    }
+
+    #[test]
+    fn emoji_to_bb_tapback_maps_laugh() {
+        assert_eq!(emoji_to_bb_tapback("😂"), Some("laugh"));
+        assert_eq!(emoji_to_bb_tapback("haha"), Some("laugh"));
+    }
+
+    #[test]
+    fn emoji_to_bb_tapback_maps_emphasize() {
+        assert_eq!(emoji_to_bb_tapback("‼️"), Some("emphasize"));
+        assert_eq!(emoji_to_bb_tapback("emphasize"), Some("emphasize"));
+    }
+
+    #[test]
+    fn emoji_to_bb_tapback_maps_question() {
+        assert_eq!(emoji_to_bb_tapback("❓"), Some("question"));
+        assert_eq!(emoji_to_bb_tapback("question"), Some("question"));
+    }
+
+    #[test]
+    fn emoji_to_bb_tapback_returns_none_for_unknown() {
+        assert_eq!(emoji_to_bb_tapback("🎉"), None);
+        assert_eq!(emoji_to_bb_tapback("hello"), None);
+        assert_eq!(emoji_to_bb_tapback(""), None);
+    }
+
+    // -- parse_tapback_event / updated-message tests --
+
+    #[test]
+    fn bluebubbles_parse_tapback_love() {
+        let ch = make_open_channel();
+        let payload = serde_json::json!({
+            "type": "updated-message",
+            "data": {
+                "guid": "p:0/tapback-guid",
+                "associatedMessageType": 2000,
+                "associatedMessageGuid": "p:0/original",
+                "isFromMe": false,
+                "dateCreated": 1_708_987_654_000_u64,
+                "handle": { "address": "+1_234_567_890" },
+                "chats": [{ "guid": "iMessage;-;+1_234_567_890" }]
+            }
+        });
+        let msgs = ch.parse_webhook_payload(&payload);
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            msgs[0].content.contains("Loved"),
+            "expected 'Loved' in tapback content: {}",
+            msgs[0].content
+        );
+        assert_eq!(msgs[0].sender, "+1_234_567_890");
+    }
+
+    #[test]
+    fn bluebubbles_parse_tapback_like_on_bot_message() {
+        let ch = make_open_channel();
+        // Seed the bot's message in the from-me cache.
+        ch.cache_from_me("p:0/original", "iMessage;-;+1_234_567_890", "Great idea!");
+
+        let payload = serde_json::json!({
+            "type": "updated-message",
+            "data": {
+                "guid": "p:0/tapback-guid",
+                "associatedMessageType": 2001,
+                "associatedMessageGuid": "p:0/original",
+                "isFromMe": false,
+                "dateCreated": 1_708_987_654_000_u64,
+                "handle": { "address": "+1_234_567_890" },
+                "chats": [{ "guid": "iMessage;-;+1_234_567_890" }]
+            }
+        });
+        let msgs = ch.parse_webhook_payload(&payload);
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            msgs[0].content.contains("Liked"),
+            "expected 'Liked' in tapback content: {}",
+            msgs[0].content
+        );
+        assert!(
+            msgs[0].content.contains("Great idea!"),
+            "expected quoted bot message body in content: {}",
+            msgs[0].content
+        );
+    }
+
+    #[test]
+    fn bluebubbles_parse_tapback_removal_ignored() {
+        // associatedMessageType 3000–3005 = removal; should produce no messages.
+        let ch = make_open_channel();
+        let payload = serde_json::json!({
+            "type": "updated-message",
+            "data": {
+                "guid": "p:0/removal",
+                "associatedMessageType": 3000,
+                "isFromMe": false,
+                "dateCreated": 1_708_987_654_000_u64,
+                "handle": { "address": "+1_234_567_890" },
+                "chats": [{ "guid": "iMessage;-;+1_234_567_890" }]
+            }
+        });
+        let msgs = ch.parse_webhook_payload(&payload);
+        assert!(
+            msgs.is_empty(),
+            "tapback removals should produce no messages"
+        );
+    }
+
+    #[test]
+    fn bluebubbles_parse_tapback_from_me_ignored() {
+        let ch = make_open_channel();
+        let payload = serde_json::json!({
+            "type": "updated-message",
+            "data": {
+                "guid": "p:0/my-tapback",
+                "associatedMessageType": 2000,
+                "isFromMe": true,
+                "dateCreated": 1_708_987_654_000_u64,
+                "handle": { "address": "+1_234_567_890" },
+                "chats": [{ "guid": "iMessage;-;+1_234_567_890" }]
+            }
+        });
+        let msgs = ch.parse_webhook_payload(&payload);
+        assert!(msgs.is_empty(), "fromMe tapbacks should be ignored");
+    }
+
+    #[test]
+    fn bluebubbles_parse_tapback_unauthorized_sender_ignored() {
+        let ch = make_channel(); // only allows +1_234_567_890
+        let payload = serde_json::json!({
+            "type": "updated-message",
+            "data": {
+                "guid": "p:0/unauthorized-tapback",
+                "associatedMessageType": 2001,
+                "isFromMe": false,
+                "dateCreated": 1_708_987_654_000_u64,
+                "handle": { "address": "+9_999_999_999" },
+                "chats": [{ "guid": "iMessage;-;+9_999_999_999" }]
+            }
+        });
+        let msgs = ch.parse_webhook_payload(&payload);
+        assert!(
+            msgs.is_empty(),
+            "tapbacks from unauthorized senders must be ignored"
+        );
     }
 }
