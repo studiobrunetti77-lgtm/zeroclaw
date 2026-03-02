@@ -7,6 +7,7 @@ import {
   Puzzle,
   Brain,
   Smartphone,
+  Wand2,
   Settings,
   DollarSign,
   Activity,
@@ -14,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { t } from '@/lib/i18n';
+import { useAuth } from '@/hooks/useAuth';
 
 const navItems = [
   { to: '/', icon: LayoutDashboard, labelKey: 'nav.dashboard' },
@@ -23,6 +25,7 @@ const navItems = [
   { to: '/integrations', icon: Puzzle, labelKey: 'nav.integrations' },
   { to: '/memory', icon: Brain, labelKey: 'nav.memory' },
   { to: '/devices', icon: Smartphone, labelKey: 'nav.devices' },
+  { to: '/setup', icon: Wand2, labelKey: 'nav.setup', onboardOnly: true },
   { to: '/config', icon: Settings, labelKey: 'nav.config' },
   { to: '/cost', icon: DollarSign, labelKey: 'nav.cost' },
   { to: '/logs', icon: Activity, labelKey: 'nav.logs' },
@@ -35,6 +38,13 @@ interface SidebarProps {
 }
 
 export default function Sidebar({ isOpen, onClose }: SidebarProps) {
+  const { serverMode } = useAuth();
+  const isOnboard = serverMode === 'onboard';
+
+  const visibleItems = isOnboard
+    ? navItems.filter((i) => i.onboardOnly)
+    : navItems.filter((i) => !i.onboardOnly);
+
   return (
     <>
       <button
@@ -74,7 +84,7 @@ export default function Sidebar({ isOpen, onClose }: SidebarProps) {
         </div>
 
         <nav className="flex-1 overflow-y-auto py-4 px-3 space-y-1">
-          {navItems.map(({ to, icon: Icon, labelKey }) => (
+          {visibleItems.map(({ to, icon: Icon, labelKey }) => (
             <NavLink
               key={to}
               to={to}
