@@ -69,3 +69,48 @@ allowed_users = ["το-όνομά-σας"] # Ποιοι επιτρέπεται �
 - Αν αλλάξετε το αρχείο `config.toml`, πρέπει να κάνετε επανεκκίνηση το ZeroClaw για να δει τις αλλαγές.
 - Χρησιμοποιήστε την εντολή `zeroclaw doctor` για να βεβαιωθείτε ότι οι ρυθμίσεις σας είναι σωστές.
 - Μην μοιράζεστε ποτέ το αρχείο `config.toml` με άλλους, καθώς περιέχει τα μυστικά κλειδιά σας (tokens).
+- Νέα ρύθμιση παρατηρησιμότητας: `observability.runtime_trace_record_http` (προεπιλογή `false`) για καταγραφή λεπτομερειών HTTP κλήσεων LLM (`llm_http_request` / `llm_http_response`). Ενεργό μόνο όταν `runtime_trace_mode` είναι `rolling` ή `full`. Τα payloads αποκρύπτουν ευαίσθητα πεδία, αλλά τα αρχεία trace παραμένουν ευαίσθητα δεδομένα λειτουργίας. Τα αιτήματα/απαντήσεις/headers περαιρούνονται αν είναι πολύ μεγάλα. Σκεφτείτε να απενεργοποιήσετε HTTP tracing σε παραγωγή.
+
+## 7. Παρατηρησιμότητα (Observability)
+
+Ρυθμίσεις για παρακολούθηση και εντοπισμό προβλημάτων.
+
+### `[observability]`
+
+| Ρύθμιση | Προεπιλογή | Σκοπός |
+|---|---|---|
+| `backend` | `none` | Backend παρατηρησιμότητας: `none`, `noop`, `log`, `prometheus`, `otel`, `opentelemetry` ή `otlp` |
+| `otel_endpoint` | `http://localhost:4318` | OTLP HTTP endpoint όταν backend είναι `otel` |
+| `otel_service_name` | `zeroclaw` | Όνομα υπηρεσίας που αποστέλλεται στον OTLP collector |
+| `runtime_trace_mode` | `none` | Λειτουργία αποθήκευσης runtime trace: `none`, `rolling` ή `full` |
+| `runtime_trace_path` | `state/runtime-trace.jsonl` | Διαδρομή JSONL runtime trace (σχετικά με workspace εκτός αν είναι απόλυτη) |
+| `runtime_trace_max_entries` | `200` | Μέγιστα αποθηκευμένα γεγονότα όταν `runtime_trace_mode = "rolling"` |
+| `runtime_trace_record_http` | `false` | Καταγραφή λεπτομερειών HTTP request/response LLM (`llm_http_request` / `llm_http_response`) σε runtime trace |
+
+Σημειώσεις:
+
+- `backend = "otel"` χρησιμοποιεί OTLP HTTP export με blocking exporter client ώστε span και metric να μπορούν να αποστέλλονται με ασφάλεια από non-Tokio contexts.
+- Οι τιμές alias `opentelemetry` και `otlp` αντιστοιχούν στο ίδιο OTel backend.
+- Runtime traces προορίζονται για debugging tool-call αποτυχιών και κακοσχηματισμένων tool payload του μοντέλου. Μπορούν να περιέχουν κείμενο εξόδου μοντέλου, οπότε κρατήστε τα απενεργοποιημένα από προεπιλογή σε shared hosts.
+- `runtime_trace_record_http` είναι ενεργό μόνο όταν `runtime_trace_mode` είναι `rolling` ή `full`.
+  - HTTP trace payloads αποκρύπτουν κοινά ευαίσθητα πεδία (π.χ. headers Authorization και πεδία query/body τύπου token), αλλά αντιμετωπίστε τα αρχεία trace ως ευαίσθητα δεδομένα λειτουργίας.
+  - Requests/responses/header values περαιρούνται αν είναι πολύ μεγάλα. Ωστόσο, LLM κυκλοφορία υψηλού όγκου με μεγάλες απαντήσεις μπορεί ακόμα να αυξήσει σημαντικά τη χρήση μνήμης και το μέγεθος αρχείων trace.
+  - Σκεφτείτε να απενεργοποιήσετε HTTP tracing σε περιβάλλοντα παραγωγής.
+- Query runtime traces με:
+  - `zeroclaw doctor traces --limit 20`
+  - `zeroclaw doctor traces --event tool_call_result --contains \"error\"`
+  - `zeroclaw doctor traces --event llm_http_response --contains \"500\"`
+  - `zeroclaw doctor traces --id <trace-id>`
+
+Παράδειγμα:
+
+```toml
+[observability]
+backend = "otel"
+otel_endpoint = "http://localhost:4318"
+otel_service_name = "zeroclaw"
+runtime_trace_mode = "rolling"
+runtime_trace_path = "state/runtime-trace.jsonl"
+runtime_trace_max_entries = 200
+runtime_trace_record_http = true
+```
