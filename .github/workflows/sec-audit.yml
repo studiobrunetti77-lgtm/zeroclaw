@@ -198,7 +198,7 @@ jobs:
 
             - name: Upload deny policy artifacts
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: deny-policy-guard
                   path: artifacts/deny-policy-guard.*
@@ -207,7 +207,7 @@ jobs:
 
             - name: Upload deny policy audit event
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: deny-policy-audit-event
                   path: artifacts/audit-event-deny-policy-guard.json
@@ -306,7 +306,7 @@ jobs:
 
             - name: Upload secrets governance artifacts
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: secrets-governance-guard
                   path: artifacts/secrets-governance-guard.*
@@ -315,7 +315,7 @@ jobs:
 
             - name: Upload secrets governance audit event
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: secrets-governance-audit-event
                   path: artifacts/audit-event-secrets-governance-guard.json
@@ -414,7 +414,7 @@ jobs:
 
             - name: Upload gitleaks artifact
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: gitleaks-report
                   path: artifacts/gitleaks.sarif
@@ -437,7 +437,7 @@ jobs:
 
             - name: Upload gitleaks audit event
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: gitleaks-audit-event
                   path: artifacts/audit-event-gitleaks-scan.json
@@ -474,7 +474,7 @@ jobs:
                   } >> "$GITHUB_STEP_SUMMARY"
 
             - name: Upload SBOM artifacts
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: sbom-snapshot
                   path: artifacts/zeroclaw.*.json
@@ -502,7 +502,7 @@ jobs:
 
             - name: Upload SBOM audit event
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: sbom-audit-event
                   path: artifacts/audit-event-sbom-snapshot.json
@@ -618,7 +618,7 @@ jobs:
 
             - name: Upload unsafe policy guard artifacts
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: unsafe-policy-guard
                   path: artifacts/unsafe-policy-guard.*
@@ -627,7 +627,7 @@ jobs:
 
             - name: Upload unsafe debt audit artifact
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: unsafe-debt-audit
                   path: artifacts/unsafe-debt-audit.json
@@ -636,7 +636,7 @@ jobs:
 
             - name: Upload unsafe policy audit event
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: unsafe-policy-audit-event
                   path: artifacts/audit-event-unsafe-policy-guard.json
@@ -645,7 +645,7 @@ jobs:
 
             - name: Upload unsafe debt audit event
               if: always()
-              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
               with:
                   name: unsafe-debt-audit-event
                   path: artifacts/audit-event-unsafe-debt-audit.json
