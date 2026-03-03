@@ -5,6 +5,8 @@ requested_toolchain="${1:-1.92.0}"
 fallback_toolchain="${2:-stable}"
 strict_mode_raw="${3:-${ENSURE_CARGO_COMPONENT_STRICT:-false}}"
 strict_mode="$(printf '%s' "${strict_mode_raw}" | tr '[:upper:]' '[:lower:]')"
+required_components_raw="${4:-${ENSURE_RUST_COMPONENTS:-auto}}"
+job_name="$(printf '%s' "${GITHUB_JOB:-}" | tr '[:upper:]' '[:lower:]')"
 
 is_truthy() {
     local value="${1:-}"
@@ -22,6 +24,54 @@ probe_cargo() {
 probe_rustc() {
     local toolchain="$1"
     rustup run "${toolchain}" rustc --version >/dev/null 2>&1
+}
+
+probe_rustfmt() {
+    local toolchain="$1"
+    rustup run "${toolchain}" cargo fmt --version >/dev/null 2>&1
+}
+
+probe_rustdoc() {
+    local toolchain="$1"
+    rustup run "${toolchain}" rustdoc --version >/dev/null 2>&1
+}
+
+ensure_required_tooling() {
+    local toolchain="$1"
+    local required_components="${2:-}"
+
+    if [ -z "${required_components}" ]; then
+        return 0
+    fi
+
+    for component in ${required_components}; do
+        rustup component add --toolchain "${toolchain}" "${component}" || true
+    done
+
+    if [[ " ${required_components} " == *" rustfmt "* ]] && ! probe_rustfmt "${toolchain}"; then
+        echo "::error::rustfmt is unavailable for toolchain ${toolchain}."
+        rustup component add --toolchain "${toolchain}" rustfmt || true
+        if ! probe_rustfmt "${toolchain}"; then
+            return 1
+        fi
+    fi
+
+    if [[ " ${required_components} " == *" rust-docs "* ]] && ! probe_rustdoc "${toolchain}"; then
+        echo "::error::rustdoc is unavailable for toolchain ${toolchain}."
+        rustup component add --toolchain "${toolchain}" rust-docs || true
+        if ! probe_rustdoc "${toolchain}"; then
+            return 1
+        fi
+    fi
+}
+
+default_required_components() {
+    local normalized_job_name="${1:-}"
+    case "${normalized_job_name}" in
+    *lint*) echo "rustfmt" ;;
+    *test*) echo "rust-docs" ;;
+    *) echo "" ;;
+    esac
 }
 
 export_toolchain_for_next_steps() {
@@ -93,6 +143,21 @@ fi
 
 if is_truthy "${strict_mode}" && [ "${selected_toolchain}" != "${requested_toolchain}" ]; then
     echo "::error::Strict mode enabled; refusing fallback toolchain ${selected_toolchain} (requested ${requested_toolchain})." >&2
+    exit 1
+fi
+
+required_components="${required_components_raw}"
+if [ "${required_components}" = "auto" ]; then
+    required_components="$(default_required_components "${job_name}")"
+fi
+
+if [ -n "${required_components}" ]; then
+    echo "Ensuring Rust components for job '${job_name:-unknown}': ${required_components}"
+fi
+
+if ! ensure_required_tooling "${selected_toolchain}" "${required_components}"; then
+    echo "Required Rust tooling unavailable for ${selected_toolchain}" >&2
+    rustup toolchain list || true
     exit 1
 fi
 
